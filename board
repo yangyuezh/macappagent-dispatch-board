@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Render collect JSON into a static board.html. No model calls; no data kept besides the page."""
+import argparse
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from html import escape
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+UNKNOWN = '<span class="unk">未知</span>'
+
+
+def local(stamp):
+    """ISO string or epoch seconds -> local datetime; None if unparseable."""
+    if stamp is None:
+        return None
+    try:
+        if isinstance(stamp, (int, float)):
+            return datetime.fromtimestamp(stamp, timezone.utc).astimezone()
+        return datetime.fromisoformat(str(stamp).replace('Z', '+00:00')).astimezone()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def when(stamp):
+    t = local(stamp)
+    return t.strftime('%Y-%m-%d %H:%M') if t else UNKNOWN
+
+
+def num(v):
+    return f'{v:,}' if isinstance(v, int) else UNKNOWN
+
+
+def total(s):
+    if s.get('association') != '已关联':
+        return None
+    t = s.get('tokens')
+    value = t.get('total_tokens') if isinstance(t, dict) else None
+    return value if type(value) is int and value >= 0 else None
+
+
+def periods(t):
+    year, week, _ = t.isocalendar()
+    monday = (t - timedelta(days=t.weekday())).date()
+    return dict(day=t.strftime('%Y-%m-%d'),
+                week=f'{year}-W{week:02d}（{monday:%m/%d} 起）',
+                month=t.strftime('%Y-%m'))
+
+
+def rollup(sessions):
+    """Per app and period. Whole-session usage goes to its start date; apps never summed."""
+    out = {k: defaultdict(lambda: dict(sessions=0, known=0, tokens=0)) for k in ('day', 'week', 'month')}
+    undated = defaultdict(int)
+    for s in sessions:
+        t = local(s.get('started_at'))
+        if not t:
+            undated[s['app']] += 1
+            continue
+        for kind, label in periods(t).items():
+            row = out[kind][(label, s['app'])]
+            row['sessions'] += 1
+            if total(s) is not None:
+                row['known'] += 1
+                row['tokens'] += total(s)
+    return out, undated
+
+
+def by_model(sessions):
+    rows = defaultdict(lambda: dict(sessions=0, known=0, tokens=0))
+    multi = defaultdict(int)
+    for s in sessions:
+        if s.get('model_usage_attributable') is False:
+            multi[(s['app'], '含未归属模型用量的')] += 1
+            continue
+        if len(s.get('models') or []) != 1:
+            multi[(s['app'], '多模型' if s.get('models') else '未记录模型')] += 1
+            continue
+        row = rows[(s['app'], s['models'][0])]
+        row['sessions'] += 1
+        if total(s) is not None:
+            row['known'] += 1
+            row['tokens'] += total(s)
+    return rows, multi
+
+
+def bars(day_rows, apps, days=30):
+    """Last N days, one strip per app on its own scale (apps' token totals are not comparable)."""
+    today = datetime.now().astimezone().date()
+    span = [today - timedelta(days=i) for i in range(days - 1, -1, -1)]
+    html = []
+    for app in apps:
+        rows = [day_rows.get((d.isoformat(), app)) for d in span]
+        vals = [r['tokens'] if r and r['known'] else None for r in rows]
+        known = [v for v in vals if v is not None]
+        peak = max(known, default=0)
+        cols = []
+        for d, r, v in zip(span, rows, vals):
+            label = '无记录' if r is None else '未知' if v is None else f'{v:,}'
+            if r and r['known'] and r['known'] < r['sessions']:
+                label += '（部分会话有用量）'
+            bar = (f'<div class="bar" style="height:{v / (peak or 1) * 100:.1f}%"></div>'
+                   if v is not None else '<span class="missing">?</span>')
+            cols.append(f'<div class="col" title="{d:%m/%d}：{label}">{bar}</div>')
+        html.append(f'<div class="strip"><div class="strip-h"><b>{escape(app)}</b>'
+                    f'<span>近 {days} 个开始日期的已知峰值 {num(peak) if known else UNKNOWN}</span></div><div class="cols">{"".join(cols)}</div>'
+                    f'<div class="axis"><span>{span[0]:%m/%d}</span><span>{span[-1]:%m/%d}</span></div></div>')
+    return ''.join(html)
+
+
+def window_name(minutes):
+    if not isinstance(minutes, int):
+        return '窗口未知'
+    if minutes % 1440 == 0:
+        return f'{minutes // 1440} 天窗口'
+    if minutes % 60 == 0:
+        return f'{minutes // 60} 小时窗口'
+    return f'{minutes} 分钟窗口'
+
+
+def percentage(value):
+    return value if type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 100 else None
+
+
+def quota_windows(app, q):
+    windows = []
+    if q.get('status') != '已读取':
+        return windows
+    for w in q.get('windows') or []:
+        left, used = percentage(w.get('remaining_percent')), percentage(w.get('used_percent'))
+        if left is None and used is None:
+            continue
+        left = 100 - used if left is None else left
+        used = 100 - left if used is None else used
+        bucket = '' if w.get('bucket') in (None, 'default', app.lower()) else ' · ' + escape(str(w['bucket']))
+        label = escape(str(w.get('label') or window_name(w.get('window_minutes')))) + bucket
+        reset = when(w.get('resets_at'))
+        if not local(w.get('resets_at')) and w.get('reset_description'):
+            reset = escape(str(w['reset_description']))
+        windows.append(f'<div class="win"><div class="win-h"><span>{label}</span>'
+            f'<b>剩余 {left:g}%</b></div><div class="meter" role="meter" '
+            f'aria-label="{label}已用额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{used:g}">'
+            f'<div style="width:{used:.1f}%"></div></div>'
+            f'<div class="win-h sub"><span>已用 {used:g}%</span><span>重置：{reset}</span></div></div>')
+    return windows
+
+
+def quota_cards(quota):
+    cards, unavailable = [], []
+    for app, q in quota.items():
+        windows = quota_windows(app, q)
+        if not windows:
+            unavailable.append(f'<li><b>{escape(app)}</b><span>未知 · {escape(str(q.get("note") or "原入口尚未返回有效额度窗口"))}</span></li>')
+            continue
+        observed = when(q.get('observed_at'))
+        source = (f'<details class="sub quota-source"><summary>来源：{"Codex 官方客户端" if app == "Codex" else "查看读取方式"}</summary>'
+                  f'{escape(str(q["source"]))}</details>') if q.get('source') else ''
+        cards.append(f'<article class="card quota-card"><div class="card-h"><b>{escape(app)}</b>'
+            f'<span class="tag ok">已读取</span></div>{"".join(windows)}'
+            f'<div class="sub">额度读取于 {observed}</div>{source}</article>')
+    result = '<div class="quota-grid">' + ''.join(cards) + '</div>' if cards else '<div class="empty">尚未取得账户额度。已读取的本机 token 记录见下方。</div>'
+    if unavailable:
+        result += (f'<details class="quota-unavailable"><summary>尚未读取的额度 · {len(unavailable)} 个 App</summary>'
+                   f'<ul class="unavailable-list">{"".join(unavailable)}</ul></details>')
+    return result
+
+
+def provider_panel(data, sessions):
+    """One app at a time; unqueried providers stay visible without invented quota."""
+    quota = data.get('quota') or {}
+    metadata = {a['app']: a for a in data.get('apps') or [] if a.get('app')}
+    names = set(quota) | set(metadata) | {s['app'] for s in sessions}
+    priority = ['Codex', 'Claude Code', 'Cursor', 'Gemini', 'Grok', 'Antigravity',
+                'Claude Science', 'Claude 桌面 Code', 'Muse']
+    names = [a for a in priority if a in names] + sorted(names - set(priority))
+    if not names:
+        return '<div class="empty">尚无 App 数据。重新采集后将在这里显示额度和本机用量。</div>'
+    marks = {'Codex': 'CX', 'Claude Code': 'CL', 'Cursor': 'CU', 'Gemini': 'GE',
+             'Grok': 'GR', 'Antigravity': 'AG', 'Claude Science': 'CS',
+             'Claude 桌面 Code': 'CD', 'Muse': 'MU'}
+    tabs, panels = [], []
+    for i, app in enumerate(names):
+        q = quota.get(app) or {}
+        windows = quota_windows(app, q)
+        active = i == 0
+        tabs.append(f'<button type="button" class="provider-tab" id="provider-tab-{i}" role="tab" '
+            f'aria-controls="provider-panel-{i}" aria-selected="{str(active).lower()}" '
+            f'tabindex="{0 if active else -1}" data-provider-tab="{i}">'
+            f'<span class="app-mark" aria-hidden="true">{escape(marks.get(app, app[:2].upper()))}</span>'
+            f'<span class="provider-name">{escape(app)}</span>'
+            f'<span class="provider-status {"ok" if windows else "unk"}">{"额度已读" if windows else "额度未知"}</span></button>')
+        mine = [s for s in sessions if s['app'] == app]
+        known = [total(s) for s in mine if total(s) is not None]
+        if app == 'Claude 桌面 Code':
+            usage = '<p class="sub">与 Claude Code 共用原会话记录，用量请在 Claude Code 中查看。</p>'
+        else:
+            usage = (f'<div class="local-usage"><div><div class="sub">已记录会话累计 token</div>'
+                     f'<div class="usage-number">{num(sum(known)) if known else UNKNOWN}</div></div>'
+                     f'<div class="usage-coverage"><b>{len(known)} / {len(mine)}</b><span>会话有可计入的用量</span></div></div>'
+                     '<p class="sub">来自本机原记录；累计 token 不等于订阅剩余额度。</p>')
+        quota_body = ''.join(windows) if windows else (
+            '<div class="quota-missing"><strong>额度未知</strong><p>'
+            + escape(str(q.get('note') or '原入口尚未返回有效额度窗口'))
+            + '</p></div>')
+        observed = f'<p class="sub">额度读取于 {when(q.get("observed_at"))}</p>' if q.get('observed_at') else ''
+        source = (f'<details class="quota-source sub"><summary>读取来源</summary>'
+                  f'{escape(str(q["source"]))}</details>') if q.get('source') else ''
+        availability = metadata.get(app, {}).get('availability')
+        panels.append(f'<section class="provider-panel" id="provider-panel-{i}" role="tabpanel" '
+            f'aria-labelledby="provider-tab-{i}" tabindex="0"{("" if active else " hidden")}>'
+            f'<div class="provider-heading"><h3>{escape(app)}</h3><span class="tag {"ok" if windows else "unk"}">'
+            f'{"额度已读取" if windows else "尚未取得额度"}</span></div>'
+            f'<div class="provider-quota">{quota_body}{observed}{source}</div>'
+            f'<div class="provider-local">{usage}'
+            f'{("<p class=sub>" + escape(str(availability)) + "</p>") if availability else ""}</div>'
+            f'<a class="panel-link" href="#sessions-title" data-show-sessions="{escape(app, quote=True)}">查看此 App 的原记录 <span aria-hidden="true">↗</span></a></section>')
+    return ('<div class="provider-shell"><div class="provider-tabs" role="tablist" aria-label="选择 App">'
+            + ''.join(tabs) + '</div>' + ''.join(panels) + '</div>'
+            '<noscript><style>.provider-panel[hidden]{display:block!important}.provider-tabs{display:none}</style>'
+            '<p class="sub">未启用 JavaScript，已展开全部 App 面板。</p></noscript>')
+
+
+def app_table(apps):
+    if not apps:
+        return ''
+    rows = ''.join('<tr>' + ''.join(f'<td class="note">{escape(str(a.get(k) or "未知"))}</td>'
+                  for k in ('app', 'availability', 'dispatch', 'note')) + '</tr>' for a in apps)
+    return ('<h2>App 接入状态</h2><div class="scroll"><table><thead><tr>'
+            '<th>App</th><th>统计</th><th>派发入口</th><th>说明</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
+
+
+def period_tables(roll):
+    names = dict(day='按日', week='按周', month='按月')
+    tabs, panes = [], []
+    for i, kind in enumerate(('day', 'week', 'month')):
+        rows = sorted(roll[kind].items(), key=lambda kv: (kv[0][0], kv[0][1]), reverse=True)
+        trs = ''.join(f'<tr><td>{escape(label)}</td><td>{escape(app)}</td><td class="n">{r["sessions"]}</td>'
+                      f'<td class="n">{r["known"]}</td><td class="n">{num(r["tokens"]) if r["known"] else UNKNOWN}</td></tr>'
+                      for (label, app), r in rows)
+        tabs.append(f'<button data-pane="{kind}"{" class=on" if i == 0 else ""}>{names[kind]}</button>')
+        panes.append(f'<div class="pane" id="pane-{kind}"{"" if i == 0 else " hidden"}><div class="scroll"><table>'
+                     f'<thead><tr><th>会话开始时间段</th><th>App</th><th class="n">会话</th><th class="n">有累计量</th>'
+                     f'<th class="n">已记录会话累计 token</th></tr></thead><tbody>{trs}</tbody></table></div></div>')
+    return f'<div class="tabs">{"".join(tabs)}</div>{"".join(panes)}'
+
+
+def model_table(rows, multi):
+    trs = ''.join(f'<tr><td>{escape(app)}</td><td><code>{escape(model)}</code></td><td class="n">{r["sessions"]}</td>'
+                  f'<td class="n">{r["known"]}</td><td class="n">{num(r["tokens"]) if r["known"] else UNKNOWN}</td></tr>'
+                  for (app, model), r in sorted(rows.items(), key=lambda kv: -kv[1]['tokens']))
+    trs += ''.join(f'<tr class="dim"><td>{escape(app)}</td><td>{escape(kind)}会话（不拆分归属）</td>'
+                   f'<td class="n">{n}</td><td class="n">—</td><td class="n">—</td></tr>'
+                   for (app, kind), n in sorted(multi.items()))
+    return (f'<div class="scroll"><table><thead><tr><th>App</th><th>模型</th><th class="n">会话</th>'
+            f'<th class="n">有用量</th><th class="n">已知 token</th></tr></thead><tbody>{trs}</tbody></table></div>')
+
+
+def session_table(sessions):
+    trs = []
+    for s in sorted(sessions, key=lambda s: s.get('last_recorded_at') or s.get('started_at') or '', reverse=True):
+        sid = s.get('session_id')
+        assoc = s.get('association')
+        notes = '；'.join(s.get('notes') or [])
+        origin = {k: s[k] for k in ('sources', 'token_basis', 'state_basis') if s.get(k)}
+        source = (f'<details><summary>原位来源</summary><code>{escape(json.dumps(origin, ensure_ascii=False, indent=2))}</code></details>'
+                  if origin else UNKNOWN)
+        token_details = []
+        for field, title in (('tokens', '原始用量分项'),
+                             ('reported_tokens', '原生报告值（归属未确认，不计入统计）')):
+            if isinstance(s.get(field), dict):
+                values = {k: ('未知' if v is None else v) for k, v in s[field].items()}
+                token_details.append(f'<details><summary>{title}</summary><code>{escape(json.dumps(values, ensure_ascii=False, indent=2))}</code></details>')
+        surfaces = (f'<details><summary>App 关联</summary><code>{escape(json.dumps(s["surfaces"], ensure_ascii=False))}</code></details>'
+                    if s.get('surfaces') else '')
+        search = ' '.join([str(sid or ''), *[str(m) for m in s.get('models') or []]]).lower()
+        trs.append(
+            f'<tr data-session-row data-app="{escape(s["app"], quote=True)}" data-search="{escape(search, quote=True)}">'
+            f'<td><b>{escape(s["app"])}</b></td>'
+            f'<td class="session-key">{f"<code>{escape(sid)}</code>" if sid else UNKNOWN}'
+            f'<div class="sub">{" · ".join(escape(m) for m in s.get("models") or []) or "模型未知"}</div></td>'
+            f'<td>{when(s.get("last_recorded_at"))}</td>'
+            f'<td>{escape(s.get("state") or "未知")}</td><td class="n">{num(total(s))}</td>'
+            f'<td><span class="tag {"ok" if assoc == "已关联" else "warn"}">{escape(assoc or "未知")}</span></td>'
+            f'<td class="source"><details class="session-detail"><summary>详情</summary>'
+            f'<p class="sub">开始：{when(s.get("started_at"))} · 结束：{when(s.get("ended_at"))}</p>'
+            f'<p class="note">{escape(s.get("coverage") or "未知")}<br>{escape(notes)}</p>'
+            f'{"".join(token_details)}{surfaces}<h4>回查原记录</h4>{source}</details></td></tr>')
+    options = ''.join(f'<option value="{escape(app, quote=True)}">{escape(app)}</option>'
+                      for app in sorted({s['app'] for s in sessions}))
+    return (f'<div class="filters"><label>App<select id="session-app"><option value="">全部 App</option>{options}</select></label>'
+            '<label class="search-label">搜索会话<input id="session-search" type="search" placeholder="会话 ID 或实际模型" autocomplete="off"></label>'
+            '<label>显示<select id="session-limit"><option value="20">最近 20 条</option><option value="50">最近 50 条</option><option value="0">全部匹配</option></select></label></div>'
+            f'<p class="sub" id="session-count" aria-live="polite">共 {len(sessions)} 条原记录</p>'
+            f'<div class="scroll"><table class="sessions"><thead><tr><th>App</th><th>会话 ID / 实际模型</th>'
+            f'<th>最后记录</th><th>原记录状态</th><th class="n">已记录 token</th><th>关联</th><th>详情</th>'
+            f'</tr></thead><tbody>{"".join(trs)}</tbody></table></div>'
+            '<p id="session-empty" class="empty" hidden>没有匹配的会话。可更换 App 或搜索词。</p>'
+            '<noscript><p class="sub">未启用 JavaScript，显示全部会话。</p></noscript>')
+
+
+CSS = '''
+:root{--bg:#f6f7fa;--card:#fff;--fg:#202633;--mute:#6d7586;--line:#e3e7ee;--accent:#4475da;--ok:#288354;--warn:#ac700c;--unk:#8991a0}
+@media(prefers-color-scheme:dark){:root{--bg:#13161b;--card:#1c2028;--fg:#e8ebf1;--mute:#99a3b5;--line:#303744;--accent:#78a3fb;--ok:#68c491;--warn:#dfb66a;--unk:#8993a5}}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 -apple-system,"PingFang SC",sans-serif}main{max-width:1180px;margin:auto;padding:28px 20px 52px}h1{font-size:23px;letter-spacing:-.4px;margin:0}h2{font-size:17px;margin:0}h3{font-size:14px;margin:18px 0 10px}h4{font-size:12px;margin:12px 0 5px}.top{display:flex;justify-content:space-between;gap:20px;align-items:flex-start}.eyebrow{font-size:11px;letter-spacing:1.4px;color:var(--mute);margin-bottom:4px}.meta,.sub{color:var(--mute);font-size:12px}.meta{margin-top:6px}.local-label{white-space:nowrap;color:var(--mute);font-size:12px;padding:4px 9px;border:1px solid var(--line);border-radius:6px}.section-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:25px 0 10px}.section-head p{margin:0}.quota-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}.card-h,.win-h,.strip-h{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.card-h>b{font-size:16px}.win{margin:13px 0}.meter{height:7px;background:var(--line);border-radius:4px;overflow:hidden;margin:7px 0}.meter div{height:100%;background:var(--accent)}.quota-source{margin-top:3px;overflow-wrap:anywhere}.tag{font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid currentColor;white-space:nowrap}.ok{color:var(--ok)}.warn{color:var(--warn)}.unk{color:var(--unk)}.empty{padding:13px 15px;border:1px dashed var(--line);border-radius:9px;color:var(--mute);font-size:13px}.quota-unavailable{margin-top:10px;color:var(--mute);font-size:12px}.unavailable-list{list-style:none;padding:0 12px;margin:8px 0}.unavailable-list li{display:flex;gap:15px;margin:6px 0}.unavailable-list b{min-width:125px;color:var(--fg)}summary{cursor:pointer}details summary{padding:3px 0}details[open]>summary{margin-bottom:7px}.fold{margin-top:20px;border:1px solid var(--line);border-radius:10px;padding:11px 14px;background:var(--card)}.fold>summary{font-weight:600}.fold h2{font-size:15px;margin:15px 0 8px}.fold .scroll{border-radius:7px}.overview{display:flex;flex-wrap:wrap;gap:8px}.app-tile{flex:1 1 180px;max-width:280px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:11px 13px}.app-tile b{font-size:13px}.app-tile .stat{font-size:20px;font-weight:650;font-variant-numeric:tabular-nums;margin:3px 0}.filters{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}.filters label{display:flex;flex-direction:column;gap:4px;color:var(--mute);font-size:11px}.filters .search-label{flex:1;min-width:200px}.filters input,.filters select{font:inherit;font-size:13px;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:7px;padding:8px 10px;min-height:36px}.filters select{min-width:140px}.filters input{width:100%}.scroll{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}table{border-collapse:collapse;width:100%}th,td{padding:9px 11px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}th{color:var(--mute);font-weight:500;font-size:11px}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}tr:last-child td{border-bottom:0}.sessions td{font-size:12px}.session-key{max-width:340px}.session-key code{font-size:10px}.session-key .sub{white-space:normal;overflow-wrap:anywhere;font-size:11px}.source code{white-space:pre-wrap;overflow-wrap:anywhere}.session-detail{min-width:40px}.session-detail[open]{width:340px;white-space:normal}.session-detail p{margin:8px 0}.session-detail details{padding:4px 0}.note{color:var(--mute);font-size:12px;white-space:normal;overflow-wrap:anywhere}.source h4{font-weight:500;color:var(--mute)}code{font:12px ui-monospace,Menlo,monospace}tr.dim td{color:var(--mute)}.tabs{margin:12px 0 8px;display:flex;gap:5px}.tabs button{font:inherit;padding:5px 12px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:7px;cursor:pointer}.tabs button.on{border-color:var(--accent);color:var(--accent)}.strip{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:11px 13px;margin-bottom:9px}.strip-h span{color:var(--mute);font-size:11px}.cols{display:flex;align-items:flex-end;gap:3px;height:65px;margin-top:9px}.col{flex:1;height:100%;display:flex;align-items:flex-end}.bar{width:100%;background:var(--accent);border-radius:2px 2px 0 0;min-height:1px}.missing{color:var(--unk);font-size:9px;margin:auto auto 0}.axis{display:flex;justify-content:space-between;color:var(--mute);font-size:10px}.rules{color:var(--mute);font-size:12px;padding-left:18px}.refresh-note{margin-top:25px;padding-top:14px;border-top:1px solid var(--line);color:var(--mute);font-size:12px}.refresh-note code{font-size:11px;color:var(--fg)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}@media(max-width:600px){main{padding:20px 12px}.top{gap:8px}.local-label{display:none}.section-head{display:block}.section-head p{margin-top:3px}.app-tile{flex-basis:140px}.filters label{flex:1}.filters .search-label{flex-basis:100%;order:-1}.filters select{width:100%;min-width:0}.unavailable-list li{display:block}.strip-h{display:block}.quota-grid{grid-template-columns:1fr}}
+.provider-shell{max-width:760px;margin:0 auto;background:var(--card);border:1px solid var(--line);border-radius:17px;box-shadow:0 10px 28px #162b4a0a;overflow:hidden}
+.provider-tabs{display:flex;gap:5px;padding:10px;overflow-x:auto;scrollbar-width:thin;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--accent) 3%,var(--card))}
+.provider-tab{flex:0 0 93px;min-width:0;border:1px solid transparent;border-radius:10px;padding:10px 5px 8px;background:transparent;color:var(--mute);font:inherit;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:3px}
+.provider-tab[aria-selected=true]{background:var(--accent);color:var(--card);box-shadow:0 2px 5px #163a771c}
+.app-mark{display:grid;place-items:center;width:28px;height:28px;font:600 12px ui-monospace,Menlo,monospace;border:1px solid currentColor;border-radius:8px;opacity:.9}
+.provider-name{font-size:12px;font-weight:600;line-height:1.35;text-align:center;overflow-wrap:anywhere}
+.provider-status{font-size:10px}.provider-tab[aria-selected=true] .provider-status{color:inherit;opacity:.8}
+.provider-panel{padding:22px 26px 8px;outline-offset:-3px;overflow-wrap:anywhere}.provider-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}.provider-heading h3{font-size:24px;letter-spacing:-.5px;margin:0}
+.provider-quota{padding:9px 0 18px}.provider-quota .win{margin:20px 0}.provider-quota .win-h{font-size:14px}.provider-quota .win-h.sub{font-size:12px}.provider-quota .meter{height:8px;margin:9px 0}
+.quota-missing{margin:16px 0 4px;padding:17px 18px;border:1px dashed var(--line);border-radius:9px;background:color-mix(in srgb,var(--unk) 4%,var(--card))}.quota-missing strong{font-size:17px;color:var(--mute)}.quota-missing p{font-size:13px;color:var(--mute);margin:7px 0 0}
+.provider-local{padding:20px 0 14px;border-top:1px solid var(--line)}.provider-local p{margin:8px 0 0}.local-usage{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}.usage-number{font-size:28px;font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:-.7px;margin-top:3px}.usage-coverage{display:flex;flex-direction:column;align-items:flex-end;font-size:12px;color:var(--mute)}.usage-coverage b{font-size:17px;color:var(--fg);font-weight:500}
+.panel-link{display:flex;justify-content:space-between;padding:14px 0;border-top:1px solid var(--line);color:var(--accent);text-decoration:none;font-size:13px}.panel-link:hover{text-decoration:underline}
+@media(max-width:600px){.provider-panel{padding:18px 17px 6px}.provider-tab{flex-basis:85px}.provider-heading h3{font-size:21px}.provider-quota .win-h{flex-wrap:wrap}.usage-number{font-size:24px}.usage-coverage{align-items:flex-start}.provider-tabs{padding:8px}.provider-shell{border-radius:13px}}
+
+'''
+
+JS = '''const providerTabs=[...document.querySelectorAll('[data-provider-tab]')];
+function selectProvider(tab,focus=false){
+ providerTabs.forEach(t=>{const chosen=t===tab;t.setAttribute('aria-selected',String(chosen));t.tabIndex=chosen?0:-1;document.getElementById(t.getAttribute('aria-controls')).hidden=!chosen;});
+ if(focus){tab.focus();tab.scrollIntoView({block:'nearest',inline:'nearest'});}
+}
+providerTabs.forEach((tab,i)=>{
+ tab.addEventListener('click',()=>selectProvider(tab));
+ tab.addEventListener('keydown',event=>{
+  let next;
+  if(event.key==='ArrowRight')next=(i+1)%providerTabs.length;
+  else if(event.key==='ArrowLeft')next=(i+providerTabs.length-1)%providerTabs.length;
+  else if(event.key==='Home')next=0;else if(event.key==='End')next=providerTabs.length-1;
+  else return;
+  event.preventDefault();selectProvider(providerTabs[next],true);
+ });
+});
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));
+ document.querySelectorAll('.pane').forEach(p=>p.hidden=p.id!=='pane-'+b.dataset.pane);
+});
+const appFilter=document.getElementById('session-app'), searchFilter=document.getElementById('session-search'), limitFilter=document.getElementById('session-limit');
+function filterSessions(){
+ const app=appFilter.value, query=searchFilter.value.trim().toLowerCase(), limit=Number(limitFilter.value);
+ const rows=[...document.querySelectorAll('[data-session-row]')]; let matched=0, shown=0;
+ rows.forEach(row=>{const match=(!app||row.dataset.app===app)&&(!query||row.dataset.search.includes(query));
+  if(match)matched++; const show=match&&(!limit||shown<limit); row.hidden=!show; if(show)shown++;
+ });
+ document.getElementById('session-count').textContent=`显示 ${shown} / ${matched} 条匹配记录 · 共 ${rows.length} 条原记录`;
+ document.getElementById('session-empty').hidden=matched!==0;
+}
+if(appFilter){appFilter.addEventListener('change',filterSessions);searchFilter.addEventListener('input',filterSessions);limitFilter.addEventListener('change',filterSessions);filterSessions();}
+document.querySelectorAll('[data-show-sessions]').forEach(link=>link.addEventListener('click',()=>{
+ const app=link.dataset.showSessions;
+ if(![...appFilter.options].some(o=>o.value===app))appFilter.add(new Option(app,app));
+ appFilter.value=app;searchFilter.value='';filterSessions();
+}));
+'''
+
+
+def render(data):
+    sessions = data.get('sessions') or []
+    apps = sorted({s['app'] for s in sessions} - {'Claude 桌面 Code'})
+    roll, undated = rollup(sessions)
+    models, multi = by_model(sessions)
+    summary = data.get('summary') or {}
+    tiles = []
+    for app in apps:
+        mine = [s for s in sessions if s['app'] == app]
+        known = [total(s) for s in mine if total(s) is not None]
+        tiles.append(f'<article class="app-tile"><b>{escape(app)}</b>'
+            f'<div class="stat">{num(sum(known)) if known else UNKNOWN}</div>'
+            f'<div class="sub">已记录 token · {len(known)}/{len(mine)} 个会话有用量</div></article>')
+    issues = ''.join(f'<li>{escape(i.get("app", ""))}：{escape(i.get("note", ""))}</li>' for i in data.get('issues') or [])
+    undated_note = '；'.join(f'{escape(a)} {n} 个会话无开始时间，未计入分期统计' for a, n in undated.items())
+    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>本机 Agent 统计看板</title><style>{CSS}</style></head>
+<body><main>
+<header class="top"><div><div class="eyebrow">MACAPPAGENT</div><h1>本机 Agent 统计看板</h1>
+<div class="meta">原记录采集于 {when(data.get("generated_at"))} · {summary.get("sessions", len(sessions))} 条会话记录 ·
+{summary.get("known_usage_sessions", "?")} 个有用量 · {summary.get("unassociated_sessions", "?")} 个无法关联</div></div><span class="local-label">本机读取 · 静态快照</span></header>
+
+<section aria-labelledby="quota-title"><div class="section-head"><h2 id="quota-title">账户额度</h2><p class="sub">选择 App，查看额度与原记录用量</p></div>
+{provider_panel(data, sessions)}</section>
+
+<section aria-labelledby="tokens-title"><div class="section-head"><h2 id="tokens-title">原记录 token</h2><p class="sub">各 App 分开统计，不等于账户剩余额度</p></div>
+<div class="overview">{"".join(tiles) or '<div class="empty">尚无可读取的会话记录。</div>'}</div>
+<details class="fold app-boundaries"><summary>App 接入状态与读取边界</summary>{app_table(data.get("apps") or [])}</details></section>
+
+<section aria-labelledby="sessions-title"><div class="section-head"><h2 id="sessions-title">最近会话</h2><p class="sub">按最后记录时间排列 · 实际模型来自原日志</p></div>
+{session_table(sessions)}</section>
+
+<details class="fold"><summary>用量趋势与分组统计</summary>
+<h2>按会话开始日分组的累计用量 · 近 30 天</h2>
+<p class="sub">整段会话用量归入开始日；跨日续聊的用量仍归原开始日。这里不表示每天实际消耗。无记录与未知均不按零处理。</p>{bars(roll["day"], apps)}
+<h2>按会话开始时间分组 · 日／周／月</h2>{period_tables(roll)}
+{f'<p class="sub">{undated_note}</p>' if undated_note else ''}
+<h2>按模型</h2>{model_table(models, multi)}</details>
+
+<details class="fold"><summary>统计口径与读取说明</summary><ul class="rules">
+<li>每个会话的整段用量归入它的开始日期，不按消息时间拆分到多天。</li>
+<li>各 App 的 token 口径不同，不合并为跨 App 总数，柱状图也各自按自身峰值缩放。Claude Code 总量含缓存读取与写入；Codex 的缓存输入是输入的子项。</li>
+<li>「未知」表示原记录没有或不能可靠计算，不是零。「无法关联」的会话不计入任何用量。</li>
+<li>多模型会话不把用量拆给单个模型。「原记录状态」只反映原 App 的记录，不代表任务达到预期。</li>
+<li>本页是重新生成的派生视图，不保存历史；原 App 清理日志后，对应统计随之消失。读取和渲染不调用模型。</li>
+{issues}</ul></details>
+<p class="refresh-note">更新此页：双击 <code>打开Agent看板.command</code> 可重新采集并打开；也可在工具目录运行 <code>./board</code>。浏览器刷新只重读已有页面，不会重新采集。<br>任务派发仍通过 <code>./dispatch</code> 人工指定 App、模型和工作目录。</p>
+</main><script>{JS}</script></body></html>
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--stdin', action='store_true', help='Read collect JSON from stdin instead of running ./collect')
+    quota_mode = parser.add_mutually_exclusive_group()
+    quota_mode.add_argument('--codex-quota', action='store_true', help='Query native Codex quota (now the default)')
+    quota_mode.add_argument('--offline', action='store_true', help='Read only local records; skip quota query')
+    parser.add_argument('-o', '--output', type=Path, default=HERE / 'board.html')
+    args = parser.parse_args()
+    if args.stdin:
+        data = json.load(sys.stdin)
+    else:
+        cmd = [sys.executable, str(HERE / 'collect')] + ([] if args.offline else ['--codex-quota'])
+        data = json.loads(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout)
+    args.output.write_text(render(data), encoding='utf-8')
+    print(args.output)
+
+
+if __name__ == '__main__':
+    main()

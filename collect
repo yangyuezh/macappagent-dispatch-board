@@ -1,0 +1,837 @@
+#!/usr/bin/env python3
+"""Read native session metadata/usage; emit JSON to stdout. No model calls or writes."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+CODEX_FIELDS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
+                'output_tokens', 'reasoning_output_tokens', 'total_tokens')
+CLAUDE_FIELDS = ('input_tokens', 'cache_read_input_tokens',
+                 'cache_creation_input_tokens', 'output_tokens')
+KINDS = re.compile(r'"type"\s*:\s*"(session_meta|turn_context|event_msg)"')
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def numbers(value, fields):
+    if not isinstance(value, dict):
+        return None
+    result = {k: value.get(k) if type(value.get(k)) is int and value[k] >= 0
+              else None for k in fields}
+    return result if any(v is not None for v in result.values()) else None
+
+
+def session(app, path):
+    return dict(app=app, session_id=None, association='无法关联',
+                models=[], started_at=None, ended_at=None, last_recorded_at=None,
+                state='未知', state_basis=None, tokens=None, token_basis=None,
+                usage_records=0, coverage='未知', notes=[],
+                sources=[dict(path=str(path), line=None)])
+
+
+def note(s, value):
+    if value not in s['notes']:
+        s['notes'].append(value)
+
+
+def read_records(path, s, codex=False):
+    try:
+        with path.open(encoding='utf-8') as f:
+            for line_no, line in enumerate(f, 1):
+                # Ignore Codex response bodies, tool results and embedded images.
+                if codex and not KINDS.search(line[:256]):
+                    continue
+                try:
+                    r = json.loads(line)
+                except (ValueError, RecursionError):
+                    note(s, '存在不完整或无法解析的记录；可能仍在写入')
+                    continue
+                if isinstance(r, dict):
+                    yield line_no, r
+    except (OSError, UnicodeError):
+        note(s, '记录读取失败或格式不受支持')
+
+
+def own_counter(snapshots):
+    """True when a child thread's counter starts at zero here and grows only by its own requests."""
+    first_total, first_last = snapshots[0]
+    if first_total != first_last:
+        return False
+    for (before, _), (after, last) in zip(snapshots, snapshots[1:]):
+        if after == before:
+            continue  # the same counter emitted again
+        for k in CODEX_FIELDS:
+            values = (before[k], after[k], (last or {}).get(k))
+            if all(v is None for v in values):
+                continue
+            if None in values or after[k] - before[k] != values[2]:
+                return False
+    return True
+
+
+def codex_session(path):
+    s = session('Codex', path)
+    snapshots = []
+    inherited = False
+    own_meta = False
+    copied_parent = None
+    history_start_ordinal = None
+    copied_history = False
+    own_history = False
+    for n, r in read_records(path, s, codex=True):
+        d = r.get('payload')
+        if not isinstance(d, dict):
+            continue
+        t, stamp = r.get('type'), r.get('timestamp')
+        if t != 'session_meta' and copied_history and not own_history:
+            # Native ordinal is zero-based across all rollout lines, including bodies.
+            if (type(history_start_ordinal) is int and history_start_ordinal >= 1
+                    and n == history_start_ordinal + 1 and t == 'event_msg'
+                    and d.get('type') == 'thread_settings_applied'
+                    and d.get('thread_id') == s['session_id']):
+                own_history = True
+                s['sources'][0]['own_history_line'] = n
+            else:
+                continue
+        if stamp and t != 'session_meta':
+            s['last_recorded_at'] = stamp
+        if t == 'session_meta':
+            sid = d.get('id') or d.get('session_id')
+            if not own_meta:
+                # The first session_meta is this file's own thread.
+                own_meta = True
+                s['session_id'] = sid
+                s['sources'][0]['line'] = n
+                s['started_at'] = d.get('timestamp') or stamp
+                copied_parent = d.get('forked_from_id')
+                history_start_ordinal = d.get('subagent_history_start_ordinal')
+                s['last_recorded_at'] = stamp
+                if copied_parent or d.get('parent_thread_id'):
+                    s['parent_session_id'] = copied_parent or d.get('parent_thread_id')
+            elif copied_parent and sid == copied_parent:
+                # The following records belong to copied history until the native boundary.
+                copied_history = True
+                own_history = False
+                continue
+            elif sid != s['session_id']:
+                note(s, '同一文件存在多个会话 ID')
+                continue
+            inherited = inherited or bool(d.get('forked_from_id') or
+                                          d.get('parent_thread_id') or
+                                          d.get('history_base'))
+        elif t == 'turn_context':
+            model = d.get('model')
+            if isinstance(model, str) and model not in s['models']:
+                s['models'].append(model)
+        elif t == 'event_msg':
+            event = d.get('type')
+            if event == 'token_count':
+                info = d.get('info')
+                usage = numbers(info.get('total_token_usage'), CODEX_FIELDS) if isinstance(info, dict) else None
+                if usage:
+                    snapshots.append((usage, numbers(info.get('last_token_usage'), CODEX_FIELDS)))
+                    s['usage_records'] += 1
+                    s['token_basis'] = dict(kind='原生日志累计快照；不累加快照',
+                                            path=str(path), line=n)
+            elif event in ('task_started', 'task_complete', 'turn_aborted'):
+                s['state'] = {'task_started': '有开始记录，未见本轮结束记录',
+                              'task_complete': '本轮执行结束',
+                              'turn_aborted': '本轮中断'}[event]
+                s['state_basis'] = dict(path=str(path), line=n, event=event)
+                s['ended_at'] = stamp if event != 'task_started' else None
+    if copied_history and not own_history:
+        snapshots = []
+        s.update(models=[], state='未知', state_basis=None, ended_at=None,
+                 model_usage_attributable=False)
+        note(s, '复制父历史的原生边界未核实；模型、状态和用量保持未知')
+    if snapshots:
+        totals = [total for total, _ in snapshots]
+        reset = any(any(a[k] is not None and b[k] is not None and b[k] < a[k]
+                        for k in CODEX_FIELDS) for a, b in zip(totals, totals[1:]))
+        if inherited and not own_counter(snapshots):
+            note(s, '存在分支或父会话；累计计数归属未核实，不计入 token')
+        elif reset:
+            note(s, '累计计数发生回退，不能可靠确定整段消耗')
+        else:
+            s['tokens'] = totals[-1]
+            s['coverage'] = '已记录用量；不保证覆盖已清理的历史'
+            if inherited:
+                # Parent counters grow only by their own requests, so this is not counted twice.
+                s['token_basis'].update(
+                    kind='子会话自有累计快照：首个快照无继承基数，逐次增量与本会话请求一致；不累加快照',
+                    parent_session_id=s.get('parent_session_id'))
+    return finish(s)
+
+
+def claude_session(path):
+    s = session('Claude Code', path)
+    messages = {}
+    last_assistant = None
+    last_user_at = None
+    missing_id = False
+    for n, r in read_records(path, s):
+        stamp = r.get('timestamp')
+        sid = r.get('sessionId')
+        if sid:
+            if s['session_id'] and s['session_id'] != sid:
+                note(s, '同一文件存在多个会话 ID')
+            s['session_id'] = sid
+            if s['sources'][0]['line'] is None:
+                s['sources'][0]['line'] = n
+        if stamp:
+            s['started_at'] = min(s['started_at'] or stamp, stamp)
+            s['last_recorded_at'] = max(s['last_recorded_at'] or stamp, stamp)
+        if r.get('type') == 'user':
+            last_user_at = stamp
+        if r.get('type') != 'assistant' or not isinstance(r.get('message'), dict):
+            continue
+        m = r['message']
+        model = m.get('model')
+        if isinstance(model, str) and model != '<synthetic>' and model not in s['models']:
+            s['models'].append(model)
+        if model == '<synthetic>':
+            continue
+        last_assistant = (stamp, m.get('stop_reason'), n)
+        usage = numbers(m.get('usage'), CLAUDE_FIELDS)
+        if not usage:
+            note(s, '部分 assistant 记录没有用量')
+            continue
+        mid = m.get('id')
+        if not mid:
+            missing_id = True
+            continue
+        # Stream fragments repeat message.id with cumulative usage: count once.
+        previous = messages.get(mid)
+        if previous and any(previous[0][k] is not None and usage[k] is not None
+                            and usage[k] < previous[0][k] for k in CLAUDE_FIELDS):
+            note(s, '同一消息的用量回退，不能可靠去重')
+        messages[mid] = (usage, n)
+    if last_assistant:
+        stamp, reason, n = last_assistant
+        if reason in ('end_turn', 'stop_sequence') and (not last_user_at or stamp and stamp >= last_user_at):
+            s['state'] = '本轮执行结束'
+            s['ended_at'] = stamp
+        s['state_basis'] = dict(path=str(path), line=n, stop_reason=reason)
+    if missing_id:
+        note(s, '部分用量缺少消息 ID，无法可靠去重')
+    if messages and not missing_id and not any('用量回退' in x for x in s['notes']):
+        total = {k: sum(u[k] for u, _ in messages.values())
+                 if all(u[k] is not None for u, _ in messages.values()) else None
+                 for k in CLAUDE_FIELDS}
+        total['total_tokens'] = sum(total.values()) if all(v is not None for v in total.values()) else None
+        s['tokens'] = total
+        s['usage_records'] = len(messages)
+        s['token_basis'] = dict(kind='按 message.id 去重后求和；缓存单列并计入总量',
+                                path=str(path), lines=[n for _, n in messages.values()])
+        s['coverage'] = '已记录用量；不含独立 subagents 子目录'
+    return finish(s)
+
+
+def finish(s):
+    if s['session_id'] and '同一文件存在多个会话 ID' not in s['notes']:
+        s['association'] = '已关联'
+    else:
+        s['tokens'] = None
+    if s['notes'] and s['tokens']:
+        s['coverage'] = '部分；详见 notes'
+    if len(s['models']) > 1:
+        note(s, '会话出现多个模型；未将总用量归属给单一模型')
+    return s
+
+
+def native_time(value):
+    try:
+        if type(value) in (int, float):
+            return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat()
+        if isinstance(value, str) and value:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            return parsed.isoformat() if parsed.tzinfo else None
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def readonly_db(path):
+    # mode=ro includes committed WAL pages; immutable=1 would silently miss them.
+    db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=2)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA query_only=ON')
+    db.execute('BEGIN')
+    return db
+
+
+def native_rows(db, table, fields):
+    # table/fields are code constants, never values from the native database.
+    available = {row[1] for row in db.execute('PRAGMA table_info(' + table + ')')}
+    if not available or fields[0] not in available:
+        raise sqlite3.DatabaseError('unsupported native schema')
+    columns = [name if name in available else 'NULL AS ' + name for name in fields]
+    return db.execute('SELECT ' + ','.join(columns) + ' FROM ' + table)
+
+
+def database_session(app, path, sid, table):
+    s = session(app, path)
+    s['session_id'] = sid
+    s['sources'] = [dict(path=str(path), table=table, record_id=sid)]
+    s['state_basis'] = dict(path=str(path), table=table, record_id=sid, field='status')
+    return s
+
+
+def cursor_sessions(path):
+    result = []
+    db = readonly_db(path)
+    try:
+        for row in db.execute("SELECT key,value FROM cursorDiskKV WHERE key LIKE 'composerData:%'"):
+            try:
+                d = json.loads(row['value'])
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(d, dict):
+                continue
+            sid = d.get('composerId')
+            if not isinstance(sid, str) or sid == 'empty-state-draft':
+                continue
+            s = database_session('Cursor', path, sid, 'cursorDiskKV')
+            s['sources'][0]['record_id'] = row['key']
+            s['state_basis']['record_id'] = row['key']
+            if row['key'] != 'composerData:' + sid:
+                note(s, '会话 ID 与原生记录键不符')
+                s['session_id'] = None
+            config = d.get('modelConfig')
+            model = config.get('modelName') if isinstance(config, dict) else None
+            if isinstance(model, str) and model != 'default':
+                s['models'].append(model)
+            s['started_at'] = native_time(d.get('createdAt'))
+            s['last_recorded_at'] = native_time(d.get('lastUpdatedAt')) or s['started_at']
+            s['state'] = '原生状态：' + str(d['status']) if d.get('status') else '未知'
+            counts = []
+            ends = []
+            for bubble in db.execute('SELECT key,value FROM cursorDiskKV WHERE key LIKE ?',
+                                     ('bubbleId:' + sid + ':%',)):
+                try:
+                    value = json.loads(bubble['value'])
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(value, dict):
+                    continue
+                info = value.get('modelInfo')
+                model = info.get('modelName') if isinstance(info, dict) else None
+                if isinstance(model, str) and model not in s['models']:
+                    s['models'].append(model)
+                usage = numbers(value.get('tokenCount'), ('inputTokens', 'outputTokens'))
+                if usage:
+                    counts.append(usage)
+                stamp = native_time(value.get('completedAtMs'))
+                if stamp:
+                    ends.append(stamp)
+            s['reported_usage_records'] = len(counts)
+            s['token_basis'] = dict(path=str(path), table='cursorDiskKV',
+                                   key_prefix='bubbleId:' + sid + ':', field='tokenCount')
+            if counts and all(all(value == 0 for value in usage.values()) for usage in counts):
+                note(s, '消息 tokenCount 全为零；未确认是实际零消耗，保留未知')
+            else:
+                note(s, '消息 tokenCount 与请求消耗的口径尚未核实，保留未知')
+            if not counts:
+                note(s, '没有可关联的本地消息用量记录')
+            if ends and d.get('status') == 'completed':
+                s['ended_at'] = max(ends)
+            result.append(finish(s))
+    finally:
+        db.close()
+    return result
+
+
+def science_sessions(path):
+    fields = ('id', 'parent_frame_id', 'root_frame_id', 'status', 'model',
+              'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
+              'aux_input_tokens', 'aux_output_tokens', 'aux_cache_read_tokens',
+              'aux_cache_write_tokens', 'created_at', 'updated_at', 'completed_at')
+    token_fields = fields[5:13]
+    result = []
+    db = readonly_db(path)
+    try:
+        rows = list(native_rows(db, 'frames', fields))
+        parents = {row['parent_frame_id'] for row in rows if row['parent_frame_id']}
+        for r in rows:
+            if not r['id']:
+                continue
+            s = database_session('Claude Science', path, r['id'], 'frames')
+            s['parent_session_id'] = r['parent_frame_id']
+            s['root_session_id'] = r['root_frame_id']
+            if isinstance(r['model'], str):
+                s['models'] = [r['model']]
+            s['state'] = '原生状态：' + str(r['status']) if r['status'] else '未知'
+            s['started_at'] = native_time(r['created_at'])
+            s['ended_at'] = native_time(r['completed_at'])
+            s['last_recorded_at'] = native_time(r['updated_at'])
+            usage = numbers(dict(r), token_fields)
+            s['token_basis'] = dict(path=str(path), table='frames', record_id=r['id'],
+                kind='原生 frame 主计数与辅助计数；缓存已包含在输入，不重复相加')
+            if usage:
+                if r['parent_frame_id'] or r['id'] in parents or r['root_frame_id'] not in (None, r['id']):
+                    s['reported_tokens'] = usage
+                    note(s, '存在父子 frame；累计计数归属未核实，不合并用量')
+                else:
+                    total_keys = ('input_tokens', 'output_tokens', 'aux_input_tokens', 'aux_output_tokens')
+                    usage['total_tokens'] = sum(usage[k] for k in total_keys) if all(
+                        usage[k] is not None for k in total_keys) else None
+                    s['tokens'] = usage
+                    s['usage_records'] = 1
+                    s['coverage'] = '原生 frame 主计数及辅助计数；缓存为输入子项'
+                    if any((usage[k] or 0) > 0 for k in ('aux_input_tokens', 'aux_output_tokens')):
+                        s['model_usage_attributable'] = False
+                        note(s, '辅助用量没有独立模型记录；不把总量全部归给 frame 的模型')
+                    if usage['total_tokens'] is None:
+                        note(s, '主计数或辅助计数缺失，总用量未知')
+            if s['started_at'] and s['ended_at'] and s['ended_at'] < s['started_at']:
+                note(s, '原记录结束时间早于创建时间；保留原值，不推算耗时')
+            result.append(finish(s))
+    finally:
+        db.close()
+    return result
+
+
+def antigravity_proto_fields(blob):
+    """Small, bounded protobuf wire reader; it never interprets message text."""
+    if not isinstance(blob, bytes) or len(blob) > 16 * 1024 * 1024:
+        raise ValueError('unsupported metadata payload')
+    offset = 0
+
+    def varint():
+        nonlocal offset
+        value = 0
+        for shift in range(0, 70, 7):
+            if offset >= len(blob):
+                raise ValueError('truncated varint')
+            byte = blob[offset]
+            offset += 1
+            if shift == 63 and byte > 1:
+                raise ValueError('overflowed varint')
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise ValueError('invalid varint')
+
+    fields = []
+    while offset < len(blob):
+        tag = varint()
+        number, wire = tag >> 3, tag & 7
+        if not 0 < number <= 536870911:
+            raise ValueError('invalid field')
+        if wire == 0:
+            value = varint()
+        else:
+            length = varint() if wire == 2 else {1: 8, 5: 4}.get(wire)
+            if length is None or offset + length > len(blob):
+                raise ValueError('invalid field length')
+            value = blob[offset:offset + length]
+            offset += length
+        fields.append((number, wire, value))
+    return fields
+
+
+def antigravity_proto_values(fields, number, wire):
+    values = []
+    for n, w, value in fields:
+        if n == number:
+            if w != wire:
+                raise ValueError('unexpected known field type')
+            values.append(value)
+    return values
+
+
+def antigravity_proto_text(fields, number):
+    values = antigravity_proto_values(fields, number, 2)
+    decoded = [value.decode('utf-8') for value in values]
+    return decoded[-1] or None if decoded else None
+
+
+def antigravity_proto_counter(fields, number, default=None):
+    values = antigravity_proto_values(fields, number, 0)
+    if any(value > 9223372036854775807 for value in values):
+        raise ValueError('overflowed counter')
+    return values[-1] if values else default
+
+
+def antigravity_generation(blob):
+    # Independently implemented from public field descriptions, not a code port:
+    # CodexBar 897bff31731bb4b21b105f6e8bf4c32a8a8bf095, AntigravityProtoReader.swift;
+    # ccusage d41bf3d48a911e9742793087142e323093ae6a4f,
+    # rust/adapters/antigravity/src/parser.rs (cache creation and retry envelopes).
+    # This is a reverse-engineered local protocol, not a Google stable interface.
+    root = antigravity_proto_fields(blob)
+    chats = antigravity_proto_values(root, 1, 2)
+    if not chats:
+        raise ValueError('unknown generation layout')
+    chat = [field for value in chats for field in antigravity_proto_fields(value)]
+    primary = antigravity_proto_values(chat, 4, 2)
+    if not primary:
+        raise ValueError('missing generation usage')
+    payloads = [[field for value in primary for field in antigravity_proto_fields(value)]]
+    for retry in antigravity_proto_values(chat, 17, 2):
+        usage = antigravity_proto_values(antigravity_proto_fields(retry), 2, 2)
+        if usage:
+            payloads.append([field for value in usage for field in antigravity_proto_fields(value)])
+    model = antigravity_proto_text(chat, 19)
+    parsed = []
+    primary_model_id = antigravity_proto_counter(payloads[0], 1)
+    for fields in payloads:
+        input_tokens = antigravity_proto_counter(fields, 2)
+        output_tokens = antigravity_proto_counter(fields, 3)
+        # Only a recognized usage envelope has protobuf scalar defaults. Missing
+        # required input/total output or malformed data never becomes zero usage.
+        if input_tokens is None or output_tokens is None:
+            raise ValueError('missing required counters')
+        cache_write = antigravity_proto_counter(fields, 4, 0)
+        cache_read = antigravity_proto_counter(fields, 5, 0)
+        reasoning = antigravity_proto_counter(fields, 9, 0)
+        text = antigravity_proto_counter(fields, 10, 0)
+        if output_tokens != reasoning + text:
+            raise ValueError('inconsistent output buckets')
+        tokens = dict(input_tokens=input_tokens, cache_creation_input_tokens=cache_write,
+                      cache_read_input_tokens=cache_read, output_tokens=output_tokens,
+                      reasoning_output_tokens=reasoning, text_output_tokens=text,
+                      total_tokens=input_tokens + cache_write + cache_read + output_tokens)
+        if any(value > 9223372036854775807 for value in tokens.values()):
+            raise ValueError('overflowed total')
+        model_id = antigravity_proto_counter(fields, 1)
+        row_model = model if not parsed or model_id is not None and model_id == primary_model_id else None
+        parsed.append(dict(tokens=tokens, model=row_model,
+                           model_id=model_id,
+                           response_id=antigravity_proto_text(fields, 11),
+                           bot_id=antigravity_proto_text(fields, 7)))
+    return parsed
+
+
+def antigravity_usage(path, sid):
+    """Aggregate one ID-verified database; never add the mirrored steps usage."""
+    db = readonly_db(path)
+    try:
+        identities = list(db.execute('SELECT DISTINCT cascade_id FROM trajectory_meta'))
+        if len(identities) != 1 or identities[0][0] != sid:
+            raise ValueError('conversation ID mismatch')
+        schema = db.execute("SELECT type FROM sqlite_master WHERE name='gen_metadata'").fetchone()
+        columns = {r[1]: r for r in db.execute('PRAGMA table_xinfo(gen_metadata)')}
+        if not schema or schema[0] != 'table' or any(
+                name not in columns or columns[name][6] for name in ('idx', 'data')):
+            raise ValueError('unsupported generation table')
+        rows = db.execute('SELECT idx, length(data), CASE WHEN typeof(data)=\'blob\' '
+                          'AND length(data)<=16777216 THEN data END FROM gen_metadata LIMIT 10001')
+        events, aliases, indices, source_rows = [], {}, set(), []
+        byte_count = 0
+        for index, length, blob in rows:
+            if type(index) is not int or index < 0 or index in indices or len(indices) >= 10000:
+                raise ValueError('unsupported generation index')
+            indices.add(index)
+            byte_count += length or 0
+            if byte_count > 64 * 1024 * 1024 or blob is None:
+                raise ValueError('metadata scan limit')
+            parsed = antigravity_generation(blob)
+            for usage in parsed:
+                keys = [(name, usage[name]) for name in ('response_id', 'bot_id') if usage[name]]
+                if not keys and len(parsed) > 1:
+                    raise ValueError('cannot associate retries')
+                matches = {aliases[key] for key in keys if key in aliases}
+                if len(matches) > 1:
+                    raise ValueError('conflicting response IDs')
+                if matches:
+                    event_index = matches.pop()
+                    if events[event_index] != usage:
+                        raise ValueError('conflicting duplicate usage')
+                else:
+                    event_index = len(events)
+                    events.append(usage)
+                for key in keys:
+                    aliases[key] = event_index
+            source_rows.append(index)
+        if not events:
+            return None
+        tokens = {key: sum(event['tokens'][key] for event in events) for key in events[0]['tokens']}
+        if any(value > 9223372036854775807 for value in tokens.values()):
+            raise ValueError('overflowed session total')
+        models = sorted({event['model'] for event in events if event['model']})
+        return dict(tokens=tokens, models=models, usage_records=len(events), rows=source_rows,
+                    model_usage_attributable=all(event['model'] for event in events))
+    finally:
+        db.close()
+
+
+def antigravity_sessions(path):
+    fields = ('conversation_id', 'last_modified_time', 'status', 'parent_conversation_id')
+    result = []
+    db = readonly_db(path)
+    try:
+        for r in native_rows(db, 'conversation_summaries', fields):
+            if not r['conversation_id']:
+                continue
+            s = database_session('Antigravity', path, r['conversation_id'], 'conversation_summaries')
+            s['parent_session_id'] = r['parent_conversation_id'] or None
+            s['state'] = '原生状态：' + str(r['status']) if r['status'] else '未知'
+            s['last_recorded_at'] = native_time(r['last_modified_time'])
+            sid = r['conversation_id']
+            usage_path = Path(path).parent / 'conversations' / (str(sid) + '.db')
+            usage = None
+            if isinstance(sid, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,200}', sid) and usage_path.is_file():
+                try:
+                    usage = antigravity_usage(usage_path, sid)
+                except (OSError, sqlite3.Error, ValueError, UnicodeError):
+                    note(s, '会话用量协议、计数或 ID 未通过校验；token 保持未知')
+            if usage:
+                for key in ('tokens', 'models', 'usage_records', 'model_usage_attributable'):
+                    s[key] = usage[key]
+                s['sources'].append(dict(path=str(usage_path), table='gen_metadata', rows=usage['rows']))
+                s['token_basis'] = dict(path=str(usage_path), table='gen_metadata', rows=usage['rows'],
+                    kind='已核对 cascade_id；generation/retry 按 response_id、bot_id 去重；不叠加 steps 镜像',
+                    counters='输入#2不含缓存；缓存写#4、缓存读#5单列；输出#3已含推理#9与文本#10',
+                    scalar_defaults='已识别用量消息中省略的缓存及输出分项按 protobuf 默认0；必需输入/总输出不补0',
+                    protocol='参考 CodexBar/ccusage 开源字段解析；非 Google 官方稳定接口')
+                s['coverage'] = '原生 generation 用量及 retry 去重汇总；未推算会话开始或完成时间'
+                note(s, 'token 为参考开源解析器的本地协议解码，非 Google 官方稳定接口')
+                if not usage['model_usage_attributable']:
+                    note(s, '部分用量缺模型标识，不将会话总量归属到单一模型')
+            else:
+                note(s, '原生会话 ID、状态与最后更新时间可读；尚无可验证的模型/token 汇总')
+            result.append(finish(s))
+    finally:
+        db.close()
+    return result
+
+
+def codex_quota(binary, timeout_seconds=12):
+    """Query a short-lived native app-server, as CodexBar's CLI source does."""
+    result = dict(status='未知', observed_at=None, windows=[],
+                  source='Codex 原生 app-server stdio / account/rateLimits/read')
+    process = None
+    try:
+        process = subprocess.Popen([binary, '-s', 'read-only', '-a', 'never',
+                                    '--no-daemon', 'app-server', '--stdio'], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                                   start_new_session=True)
+        sel = selectors.DefaultSelector()
+        sel.register(process.stdout, selectors.EVENT_READ)
+        pending = b''
+        def send(value):
+            process.stdin.write((json.dumps(value) + '\n').encode())
+            process.stdin.flush()
+        def receive(request_id):
+            nonlocal pending
+            deadline = time.monotonic() + timeout_seconds
+            while time.monotonic() < deadline:
+                while b'\n' in pending:
+                    line, pending = pending.split(b'\n', 1)
+                    obj = json.loads(line)
+                    if isinstance(obj, dict) and obj.get('id') == request_id:
+                        if 'error' in obj:
+                            raise ValueError('native query failed')
+                        response = obj.get('result', {})
+                        if not isinstance(response, dict):
+                            raise ValueError('unexpected native response')
+                        return response
+                if sel.select(max(0, deadline - time.monotonic())):
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        raise ValueError('native client unavailable')
+                    pending += chunk
+                    if len(pending) > 4_000_000:
+                        raise ValueError('oversized native response')
+            raise TimeoutError()
+        send(dict(id=1, method='initialize', params=dict(clientInfo=dict(
+            name='macappagent-dispatch-board', version='0.1'))))
+        receive(1)
+        send(dict(method='initialized'))
+        send(dict(id=2, method='account/rateLimits/read', params={}))
+        raw = receive(2)
+        buckets = raw.get('rateLimitsByLimitId')
+        if not isinstance(buckets, dict) or not buckets:
+            buckets = {'default': raw.get('rateLimits', {})}
+        for key, bucket in buckets.items():
+            if not isinstance(bucket, dict):
+                continue
+            for name in ('primary', 'secondary'):
+                w = bucket.get(name)
+                if not isinstance(w, dict):
+                    continue
+                used = w.get('usedPercent')
+                if type(used) not in (int, float) or not 0 <= used <= 100:
+                    used = None
+                result['windows'].append(dict(bucket=key, window=name,
+                    used_percent=used, remaining_percent=max(0, min(100, 100-used))
+                    if type(used) in (int, float) else None,
+                    window_minutes=w.get('windowDurationMins'), resets_at=w.get('resetsAt')))
+        result['observed_at'] = now()
+        result['status'] = '已读取' if any(w['remaining_percent'] is not None for w in result['windows']) else '未知'
+    except (OSError, ValueError, TimeoutError, TypeError):
+        result['note'] = '原生额度入口不可用或当前版本不支持；未读取凭据'
+    finally:
+        if process:
+            process.stdin.close()
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            # A short-lived query owns the whole process group, including helpers
+            # that might outlive their parent. None are intended to remain running.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.stdout.close()
+        if 'sel' in locals():
+            sel.close()
+    return result
+
+
+def desktop_links(sessions, root, issues):
+    """Link native desktop metadata to Code records without counting a second copy."""
+    index = {s['session_id']: s for s in sessions if s['app'] == 'Claude Code'
+             and s['association'] == '已关联'}
+    linked = set()
+    for path in sorted(root.glob('*/*/local_*.json')):
+        try:
+            meta = json.loads(path.read_text())
+            sid = meta.get('cliSessionId')
+            if sid in index:
+                s = index[sid]
+                s.setdefault('surfaces', ['Claude Code'])
+                if 'Claude 桌面 Code' not in s['surfaces']:
+                    s['surfaces'].append('Claude 桌面 Code')
+                s['sources'].append(dict(path=str(path), record_id=meta.get('sessionId'),
+                                         field='cliSessionId'))
+                linked.add(sid)
+        except (OSError, ValueError, AttributeError):
+            issues.append(dict(app='Claude 桌面 Code', note='部分桌面元数据无法读取'))
+    return len(linked)
+
+
+def usage_summary(sessions):
+    return dict(sessions=len(sessions),
+        known_usage_sessions=sum(s['association'] == '已关联' and
+            type((s['tokens'] or {}).get('total_tokens')) is int for s in sessions),
+        unassociated_sessions=sum(s['association'] != '已关联' for s in sessions))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--codex-home', type=Path, default=Path(os.environ.get('CODEX_HOME', '~/.codex')).expanduser())
+    parser.add_argument('--claude-home', type=Path, default=Path(os.environ.get('CLAUDE_CONFIG_DIR', '~/.claude')).expanduser())
+    parser.add_argument('--app', choices=('all', 'codex', 'claude-code', 'claude-desktop',
+                        'cursor', 'claude-science', 'antigravity', 'gemini', 'grok', 'muse'), default='all')
+    parser.add_argument('--cursor-db', type=Path, default=Path.home() / 'Library/Application Support/Cursor/User/globalStorage/state.vscdb')
+    parser.add_argument('--science-home', type=Path, default=Path.home() / '.claude-science')
+    parser.add_argument('--antigravity-home', type=Path, default=Path.home() / '.gemini/antigravity')
+    parser.add_argument('--desktop-claude-home', type=Path, default=Path.home() / 'Library/Application Support/Claude/claude-code-sessions')
+    parser.add_argument('--session', action='append', help='Exact native session ID; repeatable')
+    parser.add_argument('--codex-quota', action='store_true', help='Query through a short-lived native Codex client; no inference')
+    args = parser.parse_args()
+    data = dict(schema_version=1, generated_at=now(), sessions=[], issues=[],
+                quota={'Codex': dict(status='未知', observed_at=None, windows=[],
+                                     note='未查询；可加 --codex-quota 使用原 App 官方入口'),
+                       'Claude Code': dict(status='未知', note='原生 /usage 本机返回空额度；2026-11-01 已在 Claude App 用量页核实可见，尚未自动接入')})
+    sources = []
+    if args.app in ('all', 'codex'):
+        for folder in ('sessions', 'archived_sessions'):
+            root = args.codex_home.expanduser().resolve() / folder
+            sources.append(('Codex', root, sorted(root.rglob('*.jsonl')), codex_session))
+    if args.app in ('all', 'claude-code', 'claude-desktop'):
+        root = args.claude_home.expanduser().resolve() / 'projects'
+        sources.append(('Claude Code', root, sorted(root.glob('*/*.jsonl')), claude_session))
+    seen = {}
+    for app, root, files, reader in sources:
+        if not root.exists() and root.name != 'archived_sessions':
+            data['issues'].append(dict(app=app, path=str(root), note='记录目录不存在或不可访问'))
+        for path in files:
+            # Filenames are only a cheap filter; association still requires native ID.
+            if args.session and not any(sid in path.name for sid in args.session):
+                continue
+            s = reader(path)
+            if args.session and s['session_id'] not in args.session:
+                continue
+            key = (app, s['session_id']) if s['association'] == '已关联' else (app, str(path))
+            if key in seen:
+                old = seen[key]
+                old['sources'].extend(s['sources'])
+                # Copies never add usage. Nonidentical snapshots require manual resolution.
+                if any(old[k] != s[k] for k in ('tokens', 'models', 'state', 'last_recorded_at')):
+                    old['tokens'] = None
+                    old['coverage'] = '未知'
+                    note(old, '同一会话存在不同版本原记录；不自动合并用量')
+            else:
+                seen[key] = s
+    extra_sources = [
+        ('cursor', 'Cursor', args.cursor_db.expanduser().resolve(), cursor_sessions),
+        ('antigravity', 'Antigravity', args.antigravity_home.expanduser().resolve() / 'conversation_summaries.db', antigravity_sessions)]
+    if args.app in ('all', 'claude-science'):
+        science_dbs = sorted((args.science_home.expanduser().resolve() / 'orgs').glob('*/operon-cli.db'))
+        if not science_dbs:
+            data['issues'].append(dict(app='Claude Science', note='未找到原生会话数据库'))
+        extra_sources += [('claude-science', 'Claude Science', p, science_sessions) for p in science_dbs]
+    extra = []
+    for slug, app, path, reader in extra_sources:
+        if args.app not in ('all', slug):
+            continue
+        try:
+            extra.extend(reader(path))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            data['issues'].append(dict(app=app, path=str(path), note='原记录读取失败或结构不受支持：' + type(error).__name__))
+    sessions = list(seen.values()) + extra
+    if args.session:
+        sessions = [s for s in sessions if s['session_id'] in args.session]
+    desktop_count = desktop_links(sessions, args.desktop_claude_home.expanduser().resolve(), data['issues']) if args.app in ('all', 'claude-code', 'claude-desktop') else 0
+    if args.app == 'claude-desktop':
+        sessions = [s for s in sessions if 'Claude 桌面 Code' in s.get('surfaces', [])]
+    data['sessions'] = sorted(sessions, key=lambda s: (s['started_at'] or '', s['app']))
+    catalog = [
+        ('codex', 'Codex', '原位读取会话；累计计数异常保留未知', '已接入，人工指定'),
+        ('claude-code', 'Claude Code', '按消息 ID 去重；独立子 Agent 日志暂不汇入', '已接入，人工指定'),
+        ('claude-desktop', 'Claude 桌面 Code', f'{desktop_count} 个原生 CLI 会话已关联并去重；普通聊天/Cowork 未核实', '仅 Code 原生 CLI'),
+        ('cursor', 'Cursor', '会话/模型/状态可读；本机 tokenCount 零值未确认有效，消耗保持未知', '已发现内置 Agent CLI；派发未接入，登录需单独核实'),
+        ('claude-science', 'Claude Science', '原生 frame 计数可读；输入已含缓存，保留辅助用量', '未知，管理 CLI 不等于派发入口'),
+        ('antigravity', 'Antigravity', '会话 ID、原生状态及本地模型/token 可读；generation/retry 去重，协议不匹配保留未知', '已发现 agentapi；外部调用需原 App 服务地址，派发未接入'),
+        ('gemini', 'Gemini', '本机会话/token 来源尚未核实；原 App 的额度页已实测可见', '未知'),
+        ('grok', 'Grok', '网页 App；未读取浏览器凭据或缓存', '未知'),
+        ('muse', 'Muse', '本机会话/token 来源尚未核实；原 App 的额度页已实测可见', '未知')]
+    install_paths = {'Gemini': Path('/Applications/Gemini.app'),
+                     'Grok': Path.home() / 'Applications/Grok.app', 'Muse': Path('/Applications/Muse.app')}
+    ui_quota_notes = {
+        'Claude 桌面 Code': '2026-11-01 原 App 用量页可见；尚未自动接入，不套用其他账户额度',
+        'Gemini': '2026-11-01 原 App Usage limits 页可见当前/每周用量；尚未自动接入',
+        'Muse': '2026-11-01 原 App Usage 页可见套餐/每周用量/额外余额；尚未自动接入'}
+    data['apps'] = []
+    for slug, app, description, dispatch in catalog:
+        if args.app not in ('all', slug) and not (args.app == 'claude-desktop' and slug == 'claude-code'):
+            continue
+        count = desktop_count if slug == 'claude-desktop' else sum(s['app'] == app for s in sessions)
+        available = f'{count} 条原记录可读' if count else '记录未知或当前筛选无记录'
+        if app in install_paths:
+            available = '已安装；记录未知' if install_paths[app].exists() else '安装与记录未知'
+        data['apps'].append(dict(app=app, availability=available,
+                                 dispatch=dispatch, note=description))
+        data['quota'].setdefault(app, dict(status='未知', observed_at=None, windows=[], note=ui_quota_notes.get(app, '尚无已核实的原生自动查询入口')))
+    data['quota'] = {k: v for k, v in data['quota'].items() if k in {a['app'] for a in data['apps']}}
+    if args.codex_quota:
+        binary = shutil.which('codex') or '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
+        data['quota']['Codex'] = codex_quota(binary)
+    data['summary'] = usage_summary(data['sessions'])
+    json.dump(data, sys.stdout, ensure_ascii=False, indent=2)
+    print()
+
+
+if __name__ == '__main__':
+    main()

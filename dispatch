@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Send a human-chosen task to a human-chosen native CLI and report its session ID.
+
+No routing, retries, fallback or storage: the native App keeps the session; collect reads it later.
+"""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import os
+import signal
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+CODEX_BUNDLED = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
+# Deliberately small passthrough surface, verified against the installed CLI help.
+ALLOWED = {'codex': {'--sandbox': {'read-only', 'workspace-write'},
+                     '--skip-git-repo-check': None},
+           'claude-code': {'--permission-mode': {'manual', 'dontAsk', 'plan', 'acceptEdits'}}}
+
+
+class DispatchInterrupted(Exception):
+    pass
+
+
+def on_sigterm(signum, frame):
+    raise DispatchInterrupted('收到 SIGTERM，已中断')
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def validate_extra(app, extra):
+    result, seen, i = [], set(), 0
+    while i < len(extra):
+        flag, equals, value = extra[i].partition('=')
+        if flag not in ALLOWED[app] or flag in seen:
+            raise ValueError(f'不支持或重复的原生参数：{flag}')
+        seen.add(flag)
+        choices = ALLOWED[app][flag]
+        if choices is None:
+            if equals:
+                raise ValueError(f'{flag} 不接受参数值')
+            result.append(flag)
+        else:
+            if not equals:
+                i += 1
+                value = extra[i] if i < len(extra) else ''
+            if value not in choices:
+                raise ValueError(f'{flag} 仅支持：{", ".join(sorted(choices))}')
+            result.extend((flag, value))
+        i += 1
+    return result
+
+
+def codex_command(binary, model, cwd, extra, task):
+    return [binary, 'exec', '--json', '-m', model, '-C', str(cwd), *extra, '--', task]
+
+
+def claude_command(binary, model, session_id, extra, task):
+    return [binary, '-p', '--model', model, '--session-id', session_id,
+            '--output-format', 'json', *extra, '--', task]
+
+
+@contextmanager
+def native_process(cmd, cwd):
+    """Own the child process group so interruption cannot leave a dispatch running."""
+    process = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, text=True, start_new_session=True)
+    aborted = False
+    try:
+        yield process
+    except BaseException:
+        aborted = True
+        raise
+    finally:
+        # A dead leader may still have descendants holding its stdout pipe open.
+        # Abort must clean the group even when poll() has already reaped the leader.
+        if aborted or process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 3
+            while True:
+                process.poll()
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    break
+                except PermissionError:
+                    # macOS can transiently return EPERM while a group is dying.
+                    # Treat it as indeterminate and retry, never as confirmation.
+                    pass
+                if time.monotonic() >= deadline:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    break
+                time.sleep(.02)
+            process.wait()
+        process.stdout.close()
+
+
+def run_codex(cmd, cwd, report):
+    """Stream Codex JSONL events; session ID arrives in the first event."""
+    with native_process(cmd, cwd) as process:
+        for line in process.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get('type')
+            if kind == 'thread.started':
+                sid = event.get('thread_id')
+                if isinstance(sid, str) and sid:
+                    if report.get('session_id') and report['session_id'] != sid:
+                        report['native_error'] = '收到多个不同的原生会话 ID，无法确认关联'
+                    else:
+                        report['session_id'] = sid
+                        print(f'已开始：Codex 会话 {sid}', file=sys.stderr)
+            elif kind == 'item.completed' and isinstance(event.get('item'), dict) and event['item'].get('type') == 'agent_message':
+                report['final_message'] = event['item'].get('text')
+            elif kind in ('turn.completed', 'turn.failed', 'error'):
+                report['native_status'] = kind
+                if kind != 'turn.completed':
+                    error = event.get('error')
+                    report['native_error'] = (error.get('message') if isinstance(error, dict) else None) or event.get('message') or kind
+        report['exit_code'] = process.wait()
+    if not report.get('session_id') or report.get('native_status') != 'turn.completed':
+        report.setdefault('native_error', '未取得原生会话 ID 或明确的执行结束事件')
+
+
+def run_claude(cmd, cwd, report):
+    print(f'正在请求 Claude Code 会话 {report.get("requested_session_id")}', file=sys.stderr)
+    with native_process(cmd, cwd) as process:
+        stdout, _ = process.communicate()
+        report['exit_code'] = process.returncode
+    try:
+        result = json.loads(stdout)
+    except ValueError:
+        report['native_error'] = '原生 CLI 未返回有效 JSON 结果'
+        return
+    if not isinstance(result, dict) or result.get('type') != 'result':
+        report['native_error'] = '原生 CLI 未返回预期的 result 事件'
+        return
+    report['native_status'] = result.get('subtype')
+    if result.get('is_error'):
+        report['native_error'] = result.get('result') or '原生 CLI 报告执行失败'
+    elif result.get('subtype') != 'success' or result.get('is_error') is not False:
+        report['native_error'] = '未取得原生执行成功标记'
+    else:
+        report['final_message'] = result.get('result')
+    sid = result.get('session_id')
+    if isinstance(sid, str) and sid:
+        report['session_id'] = sid
+        if sid != report.get('requested_session_id'):
+            report['native_note'] = '原生返回的会话 ID 与请求值不同，采用原生返回值'
+    else:
+        report.setdefault('native_error', '原生结果缺少会话 ID，无法确认关联')
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage='dispatch {codex,claude-code} -m MODEL [-C DIR] TASK [-- 原生参数...]')
+    parser.add_argument('app', choices=('codex', 'claude-code'))
+    parser.add_argument('-m', '--model', required=True, help='Model chosen by the human; passed through unchanged')
+    parser.add_argument('-C', '--cwd', type=Path, default=Path.cwd(), help='Working directory for the native App')
+    parser.add_argument('task', help='Task text, or - to read it from stdin; native CLI flags go after --')
+    argv = sys.argv[1:]
+    split = argv.index('--') if '--' in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    args.extra = argv[split + 1:]
+
+    task = sys.stdin.read() if args.task == '-' else args.task
+    cwd = args.cwd.expanduser().resolve()
+    if not task.strip():
+        parser.error('任务内容为空')
+    if not cwd.is_dir():
+        parser.error(f'工作目录不存在：{cwd}')
+    try:
+        args.extra = validate_extra(args.app, args.extra)
+    except ValueError as error:
+        parser.error(str(error))
+
+    report = dict(app='Codex' if args.app == 'codex' else 'Claude Code', model_requested=args.model,
+                  cwd=str(cwd), session_id=None, started_at=now(), ended_at=None, exit_code=None,
+                  requested_session_id=None, native_status=None, final_message=None)
+    if args.app == 'codex':
+        binary = shutil.which('codex') or CODEX_BUNDLED
+        run = lambda: run_codex(codex_command(binary, args.model, cwd, args.extra, task), cwd, report)
+    else:
+        binary = shutil.which('claude')
+        if not binary:
+            parser.error('找不到 claude 命令')
+        report['requested_session_id'] = str(uuid.uuid4())
+        run = lambda: run_claude(claude_command(binary, args.model, report['requested_session_id'], args.extra, task), cwd, report)
+    previous_sigterm = signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        run()
+    except OSError as error:
+        report['native_error'] = f'无法启动原生 CLI：{error}'
+    except KeyboardInterrupt:
+        report['native_error'] = '已手动中断'
+    except DispatchInterrupted as error:
+        report['native_error'] = str(error)
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+    success = report['exit_code'] == 0 and bool(report['session_id']) and not report.get('native_error')
+    report['outcome'] = '执行结束' if success else '未确认成功'
+    report['association'] = '原生已返回 ID；日志落盘待 collect 确认' if report['session_id'] else '无法关联'
+    report['ended_at'] = now()
+    json.dump(report, sys.stdout, ensure_ascii=False, indent=2)
+    print()
+    if report['session_id']:
+        print(f'查看用量：./collect --session {report["session_id"]}', file=sys.stderr)
+    return 0 if success else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

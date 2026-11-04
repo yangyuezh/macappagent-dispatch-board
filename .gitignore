@@ -1,0 +1,21 @@
+# Generated local records and views
+board.html
+*.json
+*.jsonl
+*.csv
+*.db
+*.db-*
+*.sqlite*
+*.zip
+/outputs/
+/work/
+/evidence/
+/screens/
+
+# Local credentials, caches and machine files
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
